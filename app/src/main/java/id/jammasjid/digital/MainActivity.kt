@@ -1,6 +1,7 @@
 package id.jammasjid.digital
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -10,10 +11,15 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.WindowManager
 import android.webkit.GeolocationPermissions
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import fi.iki.elonen.NanoHTTPD
@@ -24,11 +30,13 @@ import java.net.NetworkInterface
 import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : Activity() {
-    private lateinit var server: LocalServer
+    private var server: LocalServer? = null
+    private var serverPort: Int = 8081
     lateinit var webView: WebView
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
 
     companion object {
+        private const val TAG = "JamMasjidDigital"
         private const val REQ_PICK_IMAGE = 1001
         private const val REQ_LOCATION = 1002
         const val PREFS_NAME = "smart_masjid_prefs"
@@ -36,22 +44,31 @@ class MainActivity : Activity() {
         const val KEY_AUTO_START_ENABLED = "auto_start_enabled"
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility = 5894 or 1024 or 512
+        try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = 5894 or 1024 or 512
+        } catch (e: Exception) {
+            Log.w(TAG, "Gagal mengatur flag fullscreen: ${e.message}")
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(
-                    arrayOf(
-                        Manifest.permission.ACCESS_FINE_LOCATION,
-                        Manifest.permission.ACCESS_COARSE_LOCATION
-                    ),
-                    REQ_LOCATION
-                )
+            try {
+                if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(
+                        arrayOf(
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION
+                        ),
+                        REQ_LOCATION
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Gagal meminta izin lokasi: ${e.message}")
             }
         }
 
@@ -63,67 +80,136 @@ class MainActivity : Activity() {
                 .apply()
         }
 
-        server = LocalServer(this)
-        server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+        val serverStarted = startLocalServerSafely()
 
-        webView = WebView(this)
-        webView.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            databaseEnabled = true
-            allowFileAccess = true
-            setGeolocationEnabled(true)
-            mediaPlaybackRequiresUserGesture = false
-        }
-
-        webView.webViewClient = WebViewClient()
-
-        webView.webChromeClient = object : WebChromeClient() {
-            override fun onShowFileChooser(
-                webView: WebView?,
-                filePathCallback: ValueCallback<Array<Uri>>?,
-                fileChooserParams: FileChooserParams?
-            ): Boolean {
-                fileUploadCallback?.onReceiveValue(null)
-                fileUploadCallback = filePathCallback
-
-                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "image/*"
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                }
-
-                return try {
-                    @Suppress("DEPRECATION")
-                    startActivityForResult(
-                        Intent.createChooser(intent, "Pilih Foto Latar"),
-                        REQ_PICK_IMAGE
-                    )
-                    true
-                } catch (e: Exception) {
-                    fileUploadCallback = null
-                    false
+        try {
+            webView = WebView(this)
+            webView.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                allowFileAccess = true
+                allowContentAccess = true
+                setGeolocationEnabled(true)
+                mediaPlaybackRequiresUserGesture = false
+                cacheMode = WebSettings.LOAD_DEFAULT
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 }
             }
 
-            override fun onGeolocationPermissionsShowPrompt(
-                origin: String?,
-                callback: GeolocationPermissions.Callback?
-            ) {
-                callback?.invoke(origin, true, false)
-            }
-        }
+            webView.webViewClient = object : WebViewClient() {
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (request?.isForMainFrame == true) {
+                        view?.loadUrl("file:///android_asset/index.html")
+                    }
+                }
 
-        setContentView(webView)
-        webView.loadUrl("http://127.0.0.1:8081/")
+                @Suppress("DEPRECATION")
+                override fun onReceivedError(
+                    view: WebView?,
+                    errorCode: Int,
+                    description: String?,
+                    failingUrl: String?
+                ) {
+                    super.onReceivedError(view, errorCode, description, failingUrl)
+                    if (failingUrl != null && failingUrl.startsWith("http://127.0.0.1")) {
+                        view?.loadUrl("file:///android_asset/index.html")
+                    }
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    Log.e(TAG, "WebView render process gone, memuat ulang...")
+                    recreate()
+                    return true
+                }
+            }
+
+            webView.webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    fileUploadCallback?.onReceiveValue(null)
+                    fileUploadCallback = filePathCallback
+
+                    val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "image/*"
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+
+                    return try {
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(
+                            Intent.createChooser(intent, "Pilih Foto Latar"),
+                            REQ_PICK_IMAGE
+                        )
+                        true
+                    } catch (e: Exception) {
+                        fileUploadCallback = null
+                        false
+                    }
+                }
+
+                override fun onGeolocationPermissionsShowPrompt(
+                    origin: String?,
+                    callback: GeolocationPermissions.Callback?
+                ) {
+                    callback?.invoke(origin, true, false)
+                }
+            }
+
+            setContentView(webView)
+            if (serverStarted) {
+                webView.loadUrl("http://127.0.0.1:$serverPort/")
+            } else {
+                webView.loadUrl("file:///android_asset/index.html")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Gagal inisialisasi WebView: ${e.message}", e)
+            finish()
+        }
     }
+
+    private fun startLocalServerSafely(): Boolean {
+        val candidatePorts = listOf(8081, 8082, 8083, 8090)
+        for (port in candidatePorts) {
+            try {
+                val candidate = LocalServer(this, port)
+                candidate.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+                server = candidate
+                serverPort = port
+                Log.i(TAG, "LocalServer berjalan pada port $port")
+                return true
+            } catch (e: Exception) {
+                Log.w(TAG, "Port $port tidak tersedia (${e.message}), mencoba port berikutnya...")
+            }
+        }
+        return false
+    }
+
+    fun getActivePort(): Int = serverPort
 
     fun syncWebViewNow() {
         runOnUiThread {
             try {
-                if (!isFinishing && !isDestroyed) {
+                if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
                     webView.clearCache(false)
-                    webView.loadUrl("http://127.0.0.1:8081/?t=${System.currentTimeMillis()}")
+                    if (server != null) {
+                        webView.loadUrl("http://127.0.0.1:$serverPort/?t=${System.currentTimeMillis()}")
+                    } else {
+                        webView.loadUrl("file:///android_asset/index.html?t=${System.currentTimeMillis()}")
+                    }
                 }
             } catch (_: Exception) {
             }
@@ -133,7 +219,7 @@ class MainActivity : Activity() {
     fun getDeviceIpAddress(): String {
         try {
             val interfaces = NetworkInterface.getNetworkInterfaces()
-            while (interfaces.hasMoreElements()) {
+            while (interfaces != null && interfaces.hasMoreElements()) {
                 val intf = interfaces.nextElement()
                 if (!intf.isUp || intf.isLoopback) continue
                 val addrs = intf.inetAddresses
@@ -149,8 +235,8 @@ class MainActivity : Activity() {
         }
         return try {
             @Suppress("DEPRECATION")
-            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val ipInt = wifiManager.connectionInfo.ipAddress
+            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val ipInt = wifiManager?.connectionInfo?.ipAddress ?: 0
             if (ipInt != 0) {
                 String.format(
                     "%d.%d.%d.%d",
@@ -189,14 +275,20 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         try {
-            server.stop()
+            server?.stop()
         } catch (_: Exception) {
+        }
+        if (::webView.isInitialized) {
+            try {
+                webView.destroy()
+            } catch (_: Exception) {
+            }
         }
         super.onDestroy()
     }
 }
 
-class LocalServer(private val activity: MainActivity) : NanoHTTPD("0.0.0.0", 8081) {
+class LocalServer(private val activity: MainActivity, port: Int = 8081) : NanoHTTPD("0.0.0.0", port) {
     private val configFile = File(activity.filesDir, "settings.json")
     private val configVersion = AtomicLong(1L)
     private val defaults = JSONObject(
@@ -204,7 +296,7 @@ class LocalServer(private val activity: MainActivity) : NanoHTTPD("0.0.0.0", 808
     )
 
     private fun readConfig(): JSONObject = try {
-        JSONObject(configFile.readText())
+        if (configFile.exists()) JSONObject(configFile.readText()) else defaults
     } catch (_: Exception) {
         defaults
     }
@@ -218,80 +310,99 @@ class LocalServer(private val activity: MainActivity) : NanoHTTPD("0.0.0.0", 808
         }
     }
 
-    override fun serve(session: IHTTPSession): Response {
-        if (session.method == Method.OPTIONS) {
-            return jsonResponse(Response.Status.OK, "{}")
-        }
-
-        if (session.uri == "/api/ip") {
-            val ip = activity.getDeviceIpAddress()
-            return jsonResponse(Response.Status.OK, """{"ip":"$ip","port":8081,"remoteUrl":"http://$ip:8081/remote"}""")
-        }
-
-        if (session.uri == "/api/version") {
-            return jsonResponse(Response.Status.OK, """{"version":${configVersion.get()}}""")
-        }
-
-        val prefs = activity.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-        if (session.method == Method.GET && session.uri == "/api/autostart") {
-            val enabled = prefs.getBoolean(MainActivity.KEY_AUTO_START_ENABLED, true)
-            return jsonResponse(Response.Status.OK, """{"enabled":$enabled}""")
-        }
-
-        if (session.method == Method.POST && session.uri == "/api/autostart") {
-            val body = HashMap<String, String>()
-            session.parseBody(body)
-            val data = JSONObject(body["postData"] ?: "{}")
-            val enabled = data.optBoolean("enabled", true)
-            prefs.edit()
-                .putBoolean(MainActivity.KEY_AUTO_START_ASKED, true)
-                .putBoolean(MainActivity.KEY_AUTO_START_ENABLED, enabled)
-                .apply()
-            return jsonResponse(Response.Status.OK, """{"ok":true,"enabled":$enabled}""")
-        }
-
-        if (session.method == Method.POST && session.uri == "/api/settings") {
+    private fun parseJsonBody(session: IHTTPSession): JSONObject {
+        return try {
             val body = HashMap<String, String>()
             session.parseBody(body)
             val rawBody = body["postData"]
                 ?: session.inputStream?.bufferedReader()?.use { it.readText() }
                 ?: "{}"
-            val data = JSONObject(rawBody)
-            configFile.writeText(data.toString(2))
-            val nextVer = configVersion.incrementAndGet()
-            activity.syncWebViewNow()
-            return jsonResponse(Response.Status.OK, """{"ok":true,"version":$nextVer}""")
+            JSONObject(rawBody)
+        } catch (_: Exception) {
+            JSONObject()
         }
+    }
 
-        if (session.uri == "/api/settings") {
-            return jsonResponse(Response.Status.OK, readConfig().toString())
-        }
+    override fun serve(session: IHTTPSession): Response {
+        return try {
+            if (session.method == Method.OPTIONS) {
+                return jsonResponse(Response.Status.OK, "{}")
+            }
 
-        if (session.uri == "/remote") {
-            return try {
-                val stream = activity.assets.open("remote.html")
-                newChunkedResponse(Response.Status.OK, "text/html; charset=utf-8", stream).apply {
+            if (session.uri == "/api/ip") {
+                val ip = activity.getDeviceIpAddress()
+                val port = activity.getActivePort()
+                return jsonResponse(Response.Status.OK, """{"ip":"$ip","port":$port,"remoteUrl":"http://$ip:$port/remote"}""")
+            }
+
+            if (session.uri == "/api/version") {
+                return jsonResponse(Response.Status.OK, """{"version":${configVersion.get()}}""")
+            }
+
+            val prefs = activity.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+            if (session.method == Method.GET && session.uri == "/api/autostart") {
+                val enabled = prefs.getBoolean(MainActivity.KEY_AUTO_START_ENABLED, true)
+                return jsonResponse(Response.Status.OK, """{"enabled":$enabled}""")
+            }
+
+            if (session.method == Method.POST && session.uri == "/api/autostart") {
+                val data = parseJsonBody(session)
+                val enabled = data.optBoolean("enabled", true)
+                prefs.edit()
+                    .putBoolean(MainActivity.KEY_AUTO_START_ASKED, true)
+                    .putBoolean(MainActivity.KEY_AUTO_START_ENABLED, enabled)
+                    .apply()
+                return jsonResponse(Response.Status.OK, """{"ok":true,"enabled":$enabled}""")
+            }
+
+            if (session.method == Method.POST && (session.uri == "/api/settings" || session.uri == "/api/config")) {
+                val data = parseJsonBody(session)
+                configFile.writeText(data.toString(2))
+                val nextVer = configVersion.incrementAndGet()
+                activity.syncWebViewNow()
+                return jsonResponse(Response.Status.OK, """{"ok":true,"version":$nextVer}""")
+            }
+
+            if (session.uri == "/api/settings" || session.uri == "/api/config") {
+                return jsonResponse(Response.Status.OK, readConfig().toString())
+            }
+
+            if (session.method == Method.POST && session.uri == "/api/action") {
+                val data = parseJsonBody(session)
+                if (data.optString("action") == "reload") {
+                    activity.syncWebViewNow()
+                }
+                return jsonResponse(Response.Status.OK, """{"ok":true}""")
+            }
+
+            if (session.uri == "/remote") {
+                return try {
+                    val stream = activity.assets.open("remote.html")
+                    newChunkedResponse(Response.Status.OK, "text/html; charset=utf-8", stream).apply {
+                        addHeader("Access-Control-Allow-Origin", "*")
+                    }
+                } catch (_: Exception) {
+                    newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", builtInRemoteHtml).apply {
+                        addHeader("Access-Control-Allow-Origin", "*")
+                    }
+                }
+            }
+
+            val path = when (session.uri) {
+                "/", "/admin", "/admin/" -> "index.html"
+                else -> session.uri.trimStart('/')
+            }
+
+            try {
+                val stream = activity.assets.open(path)
+                newChunkedResponse(Response.Status.OK, mime(path), stream).apply {
                     addHeader("Access-Control-Allow-Origin", "*")
                 }
             } catch (_: Exception) {
-                newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", builtInRemoteHtml).apply {
-                    addHeader("Access-Control-Allow-Origin", "*")
-                }
+                newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "File tidak ditemukan")
             }
-        }
-
-        val path = when (session.uri) {
-            "/", "/admin" -> "index.html"
-            else -> session.uri.trimStart('/')
-        }
-
-        return try {
-            val stream = activity.assets.open(path)
-            newChunkedResponse(Response.Status.OK, mime(path), stream).apply {
-                addHeader("Access-Control-Allow-Origin", "*")
-            }
-        } catch (_: Exception) {
-            newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "File tidak ditemukan")
+        } catch (e: Exception) {
+            jsonResponse(Response.Status.INTERNAL_ERROR, """{"ok":false,"error":"${e.message ?: "Server error"}"}""")
         }
     }
 
@@ -334,7 +445,7 @@ class LocalServer(private val activity: MainActivity) : NanoHTTPD("0.0.0.0", 808
 <body>
   <div class="wrap">
     <h1>Remote Pengaturan Jam Masjid</h1>
-    <div class="sub">Terhubung ke server NanoHTTPD (port 8081) lewat Wi-Fi lokal</div>
+    <div class="sub">Terhubung ke server NanoHTTPD lewat Wi-Fi lokal</div>
     <div class="card">
       <h2>1. Alamat Perangkat & Auto-Start</h2>
       <label for="baseUrl">URL Server Android</label>
@@ -481,14 +592,17 @@ class BootReceiver : BroadcastReceiver() {
             action == "android.intent.action.QUICKBOOT_POWERON" ||
             action == "com.htc.intent.action.QUICKBOOT_POWERON"
         ) {
-            val prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-            val autoStartEnabled = prefs.getBoolean(MainActivity.KEY_AUTO_START_ENABLED, true)
-            if (!autoStartEnabled) return
+            try {
+                val prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+                val autoStartEnabled = prefs.getBoolean(MainActivity.KEY_AUTO_START_ENABLED, true)
+                if (!autoStartEnabled) return
 
-            val launchIntent = Intent(context, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val launchIntent = Intent(context, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                context.startActivity(launchIntent)
+            } catch (_: Exception) {
             }
-            context.startActivity(launchIntent)
         }
     }
 }
