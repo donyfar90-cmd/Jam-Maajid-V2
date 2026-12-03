@@ -36,9 +36,18 @@
     photoDataUrls: [] // Cadangan foto terkompresi agar tetap jalan di WebView Android
   };
 
+  const safeStorage = {
+    get(k) {
+      try { return window.localStorage ? localStorage.getItem(k) : null; } catch (e) { return null; }
+    },
+    set(k, v) {
+      try { if (window.localStorage) localStorage.setItem(k, v); } catch (e) {}
+    }
+  };
+
   const getSettings = () => {
     try {
-      return { ...defaults, ...JSON.parse(localStorage.getItem(KEY) || '{}') };
+      return { ...defaults, ...JSON.parse(safeStorage.get(KEY) || '{}') };
     } catch (e) {
       return { ...defaults };
     }
@@ -182,7 +191,7 @@
         console.error('Gagal menyimpan gambar:', err);
       }
     }
-    localStorage.setItem(KEY, JSON.stringify(cfg));
+    safeStorage.set(KEY, JSON.stringify(cfg));
     await loadPhotos();
     return savedCount;
   }
@@ -214,7 +223,7 @@
     } catch (e) {}
     cfg.photoIds = [];
     cfg.photoDataUrls = [];
-    localStorage.setItem(KEY, JSON.stringify(cfg));
+    safeStorage.set(KEY, JSON.stringify(cfg));
     await loadPhotos();
   }
 
@@ -770,7 +779,7 @@
         iq: baseNames.map((_, i) => el(`iq${i}`)?.value || '0'),
         offsets: baseNames.map((_, i) => el(`off${i}`).value || '0')
       };
-      localStorage.setItem(KEY, JSON.stringify(cfg));
+      safeStorage.set(KEY, JSON.stringify(cfg));
       el('saved').textContent = 'Pengaturan berhasil disimpan!';
       setTimeout(() => {
         el('saved').textContent = '';
